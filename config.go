@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,6 +32,26 @@ type Config struct {
 	DataFile string   `json:"dataFile"` // e.g. "/data/notes.json"
 	Token    string   `json:"token"`    // bearer token
 	TTL      Duration `json:"ttl"`      // non-persistent notes older than this are dropped
+	Options  Options  `json:"options"`  // defaults for optional note fields
+}
+
+// Options holds the defaults for each optional note field. A default is used
+// when a create request leaves the field out, and at startup for notes saved
+// before the field existed.
+type Options struct {
+	Persistent PersistentOption `json:"persistent"`
+	OneOff     OneOffOption     `json:"oneOff"`
+}
+
+type PersistentOption struct {
+	Default bool `json:"default"`
+}
+
+type OneOffOption struct {
+	Default bool `json:"default"`
+	// ConsumeOnRead: whether a GET deletes the one-off notes it returns when
+	// the request has no ?consume= parameter.
+	ConsumeOnRead bool `json:"consumeOnRead"`
 }
 
 // loadConfig: defaults < config.json < .env file < process environment.
@@ -39,6 +60,9 @@ func loadConfig(path string) (Config, error) {
 		Listen:   ":8080",
 		DataFile: "notes.json",
 		TTL:      Duration{2 * time.Hour},
+		Options: Options{
+			OneOff: OneOffOption{ConsumeOnRead: true},
+		},
 	}
 
 	if b, err := os.ReadFile(path); err == nil {
@@ -67,6 +91,22 @@ func loadConfig(path string) (Config, error) {
 			return cfg, fmt.Errorf("ONCONTEXT_TTL: %w", err)
 		}
 		cfg.TTL.Duration = d
+	}
+	for _, e := range []struct {
+		key string
+		dst *bool
+	}{
+		{"ONCONTEXT_PERSISTENT_DEFAULT", &cfg.Options.Persistent.Default},
+		{"ONCONTEXT_ONEOFF_DEFAULT", &cfg.Options.OneOff.Default},
+		{"ONCONTEXT_ONEOFF_CONSUME", &cfg.Options.OneOff.ConsumeOnRead},
+	} {
+		if v := os.Getenv(e.key); v != "" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return cfg, fmt.Errorf("%s: %w", e.key, err)
+			}
+			*e.dst = b
+		}
 	}
 
 	if cfg.Token == "" {

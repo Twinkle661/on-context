@@ -2,5 +2,9 @@
   "listen": ":8080",
   "dataFile": "/data/notes.json",
   "token": "",
-  "ttl": "2h"
+  "ttl": "2h",
+  "options": {
+    "persistent": { "default": false },
+    "oneOff": { "default": false, "consumeOnRead": true }
+  }
 }

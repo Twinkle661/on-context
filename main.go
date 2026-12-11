@@ -20,11 +20,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	store, err := OpenStore(cfg.DataFile)
+	store, err := OpenStore(cfg.DataFile, cfg.Options)
 	if err != nil {
 		log.Fatalf("open store %s: %v", cfg.DataFile, err)
 	}
-	api := &API{store: store, token: []byte(cfg.Token), ttl: cfg.TTL.Duration}
+	api := &API{store: store, token: []byte(cfg.Token), ttl: cfg.TTL.Duration, opts: cfg.Options}
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -39,7 +39,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("on-context listening on %s (data=%s ttl=%s)", cfg.Listen, cfg.DataFile, cfg.TTL)
+		log.Printf("on-context listening on %s (data=%s ttl=%s options=%+v)", cfg.Listen, cfg.DataFile, cfg.TTL, cfg.Options)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}
