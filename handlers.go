@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,6 +17,7 @@ type API struct {
 	store *Store
 	token []byte
 	ttl   time.Duration
+	opts  Options
 }
 
 func (a *API) Routes() http.Handler {
@@ -65,12 +67,25 @@ func (a *API) normalize(next http.Handler) http.Handler {
 	})
 }
 
-func (a *API) listAll(w http.ResponseWriter, _ *http.Request) {
-	writeContent(w, http.StatusOK, a.store.List())
+func (a *API) listAll(w http.ResponseWriter, r *http.Request) {
+	consume, ok := a.consume(w, r)
+	if !ok {
+		return
+	}
+	notes, err := a.store.List(consume)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeContent(w, http.StatusOK, notes)
 }
 
 func (a *API) listItem(w http.ResponseWriter, r *http.Request) {
-	n, err := a.store.Get(r.PathValue("name"))
+	consume, ok := a.consume(w, r)
+	if !ok {
+		return
+	}
+	n, err := a.store.Get(r.PathValue("name"), consume)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
@@ -78,10 +93,31 @@ func (a *API) listItem(w http.ResponseWriter, r *http.Request) {
 	writeContent(w, http.StatusOK, n)
 }
 
+// consume decides whether a read deletes the one-off notes it returns:
+// ?consume=true|false if given, else options.oneOff.consumeOnRead.
+// HEAD never consumes (ServeMux routes HEAD to GET handlers).
+// On a bad value it writes a 400 and returns ok=false.
+func (a *API) consume(w http.ResponseWriter, r *http.Request) (consume, ok bool) {
+	if r.Method == http.MethodHead {
+		return false, true
+	}
+	v := r.URL.Query().Get("consume")
+	if v == "" {
+		return a.opts.OneOff.ConsumeOnRead, true
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "consume must be true or false")
+		return false, false
+	}
+	return b, true
+}
+
 type upsertReq struct {
 	NoteName   string  `json:"noteName"`
 	NoteValue  *string `json:"noteValue"`  // required on create; omitted = keep
-	Persistent *bool   `json:"persistent"` // optional; omitted = keep (false on create)
+	Persistent *bool   `json:"persistent"` // optional; omitted = keep (config default on create)
+	OneOff     *bool   `json:"oneOff"`     // optional; omitted = keep (config default on create)
 }
 
 // POST /notes -> 201 created, 200 updated
@@ -97,7 +133,7 @@ func (a *API) upsert(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "noteName must be 1-128 chars, no '/'")
 		return
 	}
-	n, created, err := a.store.Upsert(req.NoteName, req.NoteValue, req.Persistent)
+	n, created, err := a.store.Upsert(req.NoteName, req.NoteValue, req.Persistent, req.OneOff)
 	if err != nil {
 		writeStoreErr(w, err)
 		return

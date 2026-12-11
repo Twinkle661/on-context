@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,13 +13,13 @@ import (
 
 func newTestAPI(t *testing.T) (*API, *Store, *time.Time) {
 	t.Helper()
-	s, err := OpenStore(filepath.Join(t.TempDir(), "notes.json"))
+	s, err := OpenStore(filepath.Join(t.TempDir(), "notes.json"), defaultOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { return clock }
-	return &API{store: s, token: []byte("test-token"), ttl: 2 * time.Hour}, s, &clock
+	return &API{store: s, token: []byte("test-token"), ttl: 2 * time.Hour, opts: defaultOpts}, s, &clock
 }
 
 func do(t *testing.T, h http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
@@ -130,11 +131,11 @@ func TestFlow(t *testing.T) {
 		t.Fatalf("persistent should survive: %d", r.Code)
 	}
 
-	s2, err := OpenStore(s.path)
+	s2, err := OpenStore(s.path, defaultOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.List(); len(got) != 1 || got[0].NoteName != "p" {
+	if got, _ := s2.List(false); len(got) != 1 || got[0].NoteName != "p" {
 		t.Fatalf("reload: %+v", got)
 	}
 
@@ -146,5 +147,149 @@ func TestFlow(t *testing.T) {
 	}
 	if r := do(t, h, "GET", "/notes", "", tok); strings.TrimSpace(r.Body.String()) != `{"content":[]}` {
 		t.Fatalf("empty list should be []: %s", r.Body)
+	}
+}
+
+// defaultOpts matches loadConfig's built-in defaults.
+var defaultOpts = Options{OneOff: OneOffOption{ConsumeOnRead: true}}
+
+func names(t *testing.T, r *httptest.ResponseRecorder) []string {
+	t.Helper()
+	c, e := decodeEnv(t, r)
+	if e != "" {
+		t.Fatalf("unexpected error: %d %s", r.Code, r.Body)
+	}
+	var notes []Note
+	if err := json.Unmarshal(c, &notes); err != nil {
+		t.Fatalf("not a note list: %s", r.Body)
+	}
+	out := make([]string, len(notes))
+	for i, n := range notes {
+		out[i] = n.NoteName
+	}
+	return out
+}
+
+func TestOneOff(t *testing.T) {
+	api, _, _ := newTestAPI(t)
+	h := api.Routes()
+	const tok = "test-token"
+	post := func(body string) {
+		t.Helper()
+		if r := do(t, h, "POST", "/notes", body, tok); r.Code >= 300 {
+			t.Fatalf("post %s: %d %s", body, r.Code, r.Body)
+		}
+	}
+
+	// default oneOff=false on create
+	r := do(t, h, "POST", "/notes", `{"noteName":"keep","noteValue":"k"}`, tok)
+	if !strings.Contains(r.Body.String(), `"oneOff":false`) {
+		t.Fatalf("default oneOff: %s", r.Body)
+	}
+	post(`{"noteName":"once","noteValue":"o","oneOff":true}`)
+
+	// HEAD and ?consume=false do not consume
+	if r := do(t, h, "HEAD", "/notes/once", "", tok); r.Code != 200 {
+		t.Fatalf("head: %d", r.Code)
+	}
+	if got := names(t, do(t, h, "GET", "/notes?consume=false", "", tok)); len(got) != 2 {
+		t.Fatalf("consume=false list: %v", got)
+	}
+	// bad consume value -> 400, nothing consumed
+	if r := do(t, h, "GET", "/notes?consume=maybe", "", tok); r.Code != 400 {
+		t.Fatalf("bad consume: %d", r.Code)
+	}
+
+	// default list read returns the one-off note once, then it's gone
+	if got := names(t, do(t, h, "GET", "/notes", "", tok)); len(got) != 2 {
+		t.Fatalf("first list: %v", got)
+	}
+	if got := names(t, do(t, h, "GET", "/notes", "", tok)); len(got) != 1 || got[0] != "keep" {
+		t.Fatalf("second list: %v", got)
+	}
+
+	// single-item read consumes too
+	post(`{"noteName":"once","noteValue":"o2","oneOff":true}`)
+	if r := do(t, h, "GET", "/notes/once", "", tok); r.Code != 200 || !strings.Contains(r.Body.String(), "o2") {
+		t.Fatalf("item read: %d %s", r.Code, r.Body)
+	}
+	if r := do(t, h, "GET", "/notes/once", "", tok); r.Code != 404 {
+		t.Fatalf("item re-read: want 404 got %d", r.Code)
+	}
+
+	// update without oneOff keeps it; explicit false clears it
+	post(`{"noteName":"once","noteValue":"o3","oneOff":true}`)
+	post(`{"noteName":"once","noteValue":"o4"}`)
+	post(`{"noteName":"keep","noteValue":"k2","oneOff":false}`)
+	do(t, h, "GET", "/notes", "", tok)
+	if got := names(t, do(t, h, "GET", "/notes", "", tok)); len(got) != 1 || got[0] != "keep" {
+		t.Fatalf("after update: %v", got)
+	}
+}
+
+func TestConfiguredDefaults(t *testing.T) {
+	api, s, _ := newTestAPI(t)
+	opts := Options{
+		Persistent: PersistentOption{Default: true},
+		OneOff:     OneOffOption{Default: true, ConsumeOnRead: false},
+	}
+	api.opts, s.opts = opts, opts
+	h := api.Routes()
+	const tok = "test-token"
+
+	r := do(t, h, "POST", "/notes", `{"noteName":"a","noteValue":"v"}`, tok)
+	if !strings.Contains(r.Body.String(), `"persistent":true`) || !strings.Contains(r.Body.String(), `"oneOff":true`) {
+		t.Fatalf("configured defaults: %s", r.Body)
+	}
+	// consumeOnRead=false: plain reads keep it, ?consume=true takes it
+	do(t, h, "GET", "/notes", "", tok)
+	if got := names(t, do(t, h, "GET", "/notes?consume=true", "", tok)); len(got) != 1 {
+		t.Fatalf("should still be there: %v", got)
+	}
+	if got := names(t, do(t, h, "GET", "/notes", "", tok)); len(got) != 0 {
+		t.Fatalf("should be consumed: %v", got)
+	}
+}
+
+func TestOpenFillsMissingFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "notes.json")
+	old := `[{"noteName":"a","noteValue":"v","updated":"2027-01-01T12:00:00Z","persistent":false},
+	         {"noteName":"b","noteValue":"v","updated":"2027-01-01T12:00:00Z","persistent":true,"oneOff":false}]`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Persistent: PersistentOption{Default: true}, OneOff: OneOffOption{Default: true}}
+	s, err := OpenStore(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.List(false)
+	// a: persistent was explicit false -> kept; oneOff missing -> default true
+	// b: both explicit -> untouched
+	if got[0].Persistent || !got[0].OneOff || !got[1].Persistent || got[1].OneOff {
+		t.Fatalf("fill: %+v", got)
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Count(string(b), `"oneOff"`) != 2 {
+		t.Fatalf("file not rewritten with explicit fields: %s", b)
+	}
+}
+
+func TestFailedWriteLeavesMemoryUntouched(t *testing.T) {
+	_, s, _ := newTestAPI(t)
+	v := "v"
+	yes := true
+	if _, _, err := s.Upsert("a", &v, nil, &yes); err != nil {
+		t.Fatal(err)
+	}
+	s.path = filepath.Join(t.TempDir(), "missing-dir", "notes.json") // persist will fail
+	if _, err := s.Get("a", true); err == nil {
+		t.Fatal("expected write error")
+	}
+	if _, err := s.Drop("a"); err == nil {
+		t.Fatal("expected write error")
+	}
+	if got, _ := s.List(false); len(got) != 1 {
+		t.Fatalf("memory changed despite failed write: %+v", got)
 	}
 }

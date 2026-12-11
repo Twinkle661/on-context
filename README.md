@@ -11,13 +11,15 @@ Uses only the Go standard library.
   "noteName": "weather",
   "noteValue": "{\"WeatherCondition\":\"Windy\",\"FeelsLike\":\"15°C\"}",
   "updated": "2027-01-01T12:00:00Z",
-  "persistent": false
+  "persistent": false,
+  "oneOff": false
 }
 ```
 
 - `noteValue` is an opaque string. The server doesn't parse it.
 - `updated` is set by the server, from the system clock (UTC), on every write.
 - Before each request, any note with `persistent: false` and `now - updated > ttl` is deleted.
+- A note with `oneOff: true` is deleted by the first read that returns it, unless that read opts out (see below). `persistent` and `oneOff` are independent: a one-off, non-persistent note goes away at whichever comes first, its first read or the TTL.
 
 ## API
 
@@ -38,10 +40,17 @@ Every JSON response uses the same envelope:
 {"content": null, "error": "note not found"}  // failure
 ```
 
-Upsert body: `{"noteName": "...", "noteValue": "...", "persistent": true}`
+Upsert body: `{"noteName": "...", "noteValue": "...", "persistent": true, "oneOff": false}`
 
 - `noteValue` is required when creating a note. If you leave it out on an update, the old value is kept.
-- `persistent` is optional. A new note defaults to `false`. If you leave it out on an update, the old value is kept.
+- `persistent` and `oneOff` are optional. A new note takes the default from `options` in the config (both `false` out of the box). If you leave one out on an update, the old value is kept.
+
+Reading one-off notes: `GET /notes` and `GET /notes/{name}` accept `?consume=true|false`.
+
+- `consume=true`: one-off notes in the response are deleted as they are returned.
+- `consume=false`: nothing is deleted.
+- Not given: falls back to `options.oneOff.consumeOnRead` (default `true`).
+- `HEAD` never consumes.
 
 ```sh
 curl -X POST localhost:8080/notes -H "X-Api-Key: $TOKEN" \
@@ -58,6 +67,11 @@ Settings are applied in this order, each one overriding the one before: defaults
 | `dataFile` | `ONCONTEXT_DATA` | `notes.json` |
 | `token` | `ONCONTEXT_TOKEN` | — (required) |
 | `ttl` | `ONCONTEXT_TTL` | `2h` |
+| `options.persistent.default` | `ONCONTEXT_PERSISTENT_DEFAULT` | `false` |
+| `options.oneOff.default` | `ONCONTEXT_ONEOFF_DEFAULT` | `false` |
+| `options.oneOff.consumeOnRead` | `ONCONTEXT_ONEOFF_CONSUME` | `true` |
+
+`options` holds the defaults for the optional note fields. They apply when a create request leaves a field out, and at startup: if the data file has notes saved before a field existed, the missing field is filled with its default and the file is rewritten once.
 
 Use `-config path` or `ONCONTEXT_CONFIG` to point to a config file somewhere else.
 

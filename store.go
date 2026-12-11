@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -14,6 +16,7 @@ type Note struct {
 	NoteValue  string    `json:"noteValue"`
 	Updated    time.Time `json:"updated"`
 	Persistent bool      `json:"persistent"`
+	OneOff     bool      `json:"oneOff"`
 }
 
 var (
@@ -23,15 +26,29 @@ var (
 
 // Store keeps notes in an ordered slice (insertion order is preserved in the
 // JSON file) and rewrites the whole file atomically after every mutation.
+//
+// Mutations are copy-on-write: the new slice is written to disk first and
+// only becomes s.notes once the write succeeded, so memory never runs ahead
+// of the file.
 type Store struct {
 	mu    sync.Mutex
 	path  string
 	notes []Note
+	opts  Options          // defaults for optional note fields
 	now   func() time.Time // system clock; swappable in tests
 }
 
-func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, now: func() time.Time { return time.Now().UTC() }}
+// storedNote is the on-disk shape. Optional fields are pointers so a note
+// saved before the field existed can be told apart from an explicit false.
+// The outer fields shadow Note's fields of the same JSON name.
+type storedNote struct {
+	Note
+	Persistent *bool `json:"persistent"`
+	OneOff     *bool `json:"oneOff"`
+}
+
+func OpenStore(path string, opts Options) (*Store, error) {
+	s := &Store{path: path, opts: opts, now: func() time.Time { return time.Now().UTC() }}
 	b, err := os.ReadFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -40,27 +57,56 @@ func OpenStore(path string) (*Store, error) {
 	case err != nil:
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &s.notes); err != nil {
+	var raw []storedNote
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err
 	}
-	if s.notes == nil {
-		s.notes = []Note{}
+
+	// Fill optional fields missing from older files with the configured
+	// defaults, then write the file back so every field is explicit.
+	s.notes = make([]Note, len(raw))
+	filled := 0
+	for i, r := range raw {
+		n, missing := r.Note, false
+		n.Persistent, missing = orDefault(r.Persistent, opts.Persistent.Default, missing)
+		n.OneOff, missing = orDefault(r.OneOff, opts.OneOff.Default, missing)
+		if missing {
+			filled++
+		}
+		s.notes[i] = n
+	}
+	if filled > 0 {
+		if err := s.persist(s.notes); err != nil {
+			return nil, err
+		}
+		log.Printf("store: filled missing optional fields on %d note(s) with defaults", filled)
 	}
 	return s, nil
 }
 
-func (s *Store) indexOf(name string) int {
-	for i := range s.notes {
-		if s.notes[i].NoteName == name {
-			return i
-		}
+func orDefault(p *bool, def, missing bool) (bool, bool) {
+	if p == nil {
+		return def, true
 	}
-	return -1
+	return *p, missing
 }
 
-// persist must be called with s.mu held.
-func (s *Store) persist() error {
-	b, err := json.MarshalIndent(s.notes, "", "  ")
+func (s *Store) indexOf(name string) int {
+	return slices.IndexFunc(s.notes, func(n Note) bool { return n.NoteName == name })
+}
+
+// commit writes next to disk and, only if that succeeds, makes it current.
+// Must be called with s.mu held.
+func (s *Store) commit(next []Note) error {
+	if err := s.persist(next); err != nil {
+		return err
+	}
+	s.notes = next
+	return nil
+}
+
+func (s *Store) persist(notes []Note) error {
+	b, err := json.MarshalIndent(notes, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -89,7 +135,7 @@ func (s *Store) Normalize(ttl time.Duration) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	kept := s.notes[:0]
+	kept := make([]Note, 0, len(s.notes))
 	var removed []string
 	for _, n := range s.notes {
 		if !n.Persistent && now.Sub(n.Updated) > ttl {
@@ -98,55 +144,81 @@ func (s *Store) Normalize(ttl time.Duration) ([]string, error) {
 		}
 		kept = append(kept, n)
 	}
-	s.notes = kept
 	if len(removed) == 0 {
 		return nil, nil
 	}
-	return removed, s.persist()
+	return removed, s.commit(kept)
 }
 
-func (s *Store) List() []Note {
+// List returns every note. With consume set, the one-off notes among them
+// are deleted in the same critical section, so each is handed out once.
+func (s *Store) List(consume bool) ([]Note, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]Note, len(s.notes))
-	copy(out, s.notes)
-	return out
-}
-
-func (s *Store) Get(name string) (Note, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if i := s.indexOf(name); i >= 0 {
-		return s.notes[i], nil
+	out := slices.Clone(s.notes)
+	isOneOff := func(n Note) bool { return n.OneOff }
+	if consume && slices.ContainsFunc(s.notes, isOneOff) {
+		if err := s.commit(slices.DeleteFunc(slices.Clone(s.notes), isOneOff)); err != nil {
+			return nil, err
+		}
 	}
-	return Note{}, ErrNotFound
+	return out, nil
+}
+
+// Get returns one note. With consume set, a one-off note is deleted as it
+// is read.
+func (s *Store) Get(name string, consume bool) (Note, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.indexOf(name)
+	if i < 0 {
+		return Note{}, ErrNotFound
+	}
+	n := s.notes[i]
+	if consume && n.OneOff {
+		if err := s.commit(slices.Delete(slices.Clone(s.notes), i, i+1)); err != nil {
+			return Note{}, err
+		}
+	}
+	return n, nil
 }
 
 // Upsert creates or updates a note. Nil fields keep the existing value;
-// on create, value is required and persistent defaults to false.
-// `updated` is always set to the server's current time.
-func (s *Store) Upsert(name string, value *string, persistent *bool) (Note, bool, error) {
+// on create, value is required and the optional flags take their
+// configured defaults. `updated` is always set to the server's current time.
+func (s *Store) Upsert(name string, value *string, persistent, oneOff *bool) (Note, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	next := slices.Clone(s.notes)
 	i := s.indexOf(name)
 	created := i < 0
 	if created {
 		if value == nil {
 			return Note{}, false, ErrValueMissing
 		}
-		s.notes = append(s.notes, Note{NoteName: name})
-		i = len(s.notes) - 1
+		next = append(next, Note{
+			NoteName:   name,
+			Persistent: s.opts.Persistent.Default,
+			OneOff:     s.opts.OneOff.Default,
+		})
+		i = len(next) - 1
 	}
-	n := &s.notes[i]
+	n := &next[i]
 	if value != nil {
 		n.NoteValue = *value
 	}
 	if persistent != nil {
 		n.Persistent = *persistent
 	}
+	if oneOff != nil {
+		n.OneOff = *oneOff
+	}
 	n.Updated = s.now()
-	return *n, created, s.persist()
+	if err := s.commit(next); err != nil {
+		return Note{}, false, err
+	}
+	return *n, created, nil
 }
 
 // Drop removes a note and returns what was removed.
@@ -158,6 +230,8 @@ func (s *Store) Drop(name string) (Note, error) {
 		return Note{}, ErrNotFound
 	}
 	n := s.notes[i]
-	s.notes = append(s.notes[:i], s.notes[i+1:]...)
-	return n, s.persist()
+	if err := s.commit(slices.Delete(slices.Clone(s.notes), i, i+1)); err != nil {
+		return Note{}, err
+	}
+	return n, nil
 }
