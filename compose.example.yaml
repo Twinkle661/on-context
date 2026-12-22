@@ -4,6 +4,7 @@ services:
     # To pin or roll back, replace latest with a full commit hash from main.
     image: ghcr.io/twinkle661/on-context:latest
     build: .
+    container_name: on-context
     restart: unless-stopped
     env_file:
       - path: .env
