@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer commit on the same branch or PR replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/twinkle661/on-context # must be lowercase
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27" # keep in step with the Dockerfile
+          cache: false # no dependencies, so no go.sum to key a cache on
+
+      - run: go vet ./...
+      - run: go test -race ./...
+
+      - name: Build image
+        run: docker build -t "$IMAGE:latest" -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Check that the image starts and can write to /data
+        run: |
+          docker run -d --name smoke -p 8080:8080 -e ONCONTEXT_TOKEN=smoke "$IMAGE:latest"
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:8080/healthz || { docker logs smoke; exit 1; }
+          curl -fsS -H "X-Api-Key: smoke" -d '{"noteName":"smoke","noteValue":"ok"}' http://localhost:8080/notes || { docker logs smoke; exit 1; }
+
+      # Pull requests stop here. Only commits on main are published.
+      - name: Publish image
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
