@@ -77,14 +77,28 @@ Use `-config path` or `ONCONTEXT_CONFIG` to point to a config file somewhere els
 
 ## Run
 
+With Docker, from a clone of this repository:
+
 ```sh
-go run .                       # local
-cp .env.example .env           # set ONCONTEXT_TOKEN
+cp compose.example.yaml compose.yaml
+echo "ONCONTEXT_TOKEN=$(openssl rand -hex 32)" > .env   # other settings: .env.example
 mkdir -p data                  # as your normal user (uid 1000)
-docker compose up -d --build
+docker compose pull            # prebuilt image, x86-64 only
+docker compose up -d
 ```
 
+To build from source instead, skip the pull and run `docker compose up -d --build`.
+
+The image is published from `main` once the tests pass, so `latest` can include breaking changes. For a fixed version, replace `latest` in `compose.yaml` with a full commit hash from `main`.
+
 The container runs as `1000:100` with working directory `/data`, so a `./data` folder created by your normal user works as-is. If your host user is different, override it in compose with `user: "<uid>:<gid>"`.
+
+Without Docker (needs Go):
+
+```sh
+go install github.com/Twinkle661/on-context@latest
+ONCONTEXT_TOKEN=<token> on-context      # notes.json goes in the current directory
+```
 
 ## License
 
